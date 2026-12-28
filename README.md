@@ -100,7 +100,7 @@ Local runs use the values in `.dev.vars`. Even with `DRY_RUN=true`, a local run 
 2. Confirm `SYNC_START_AT` is the intended cutoff. Tickets created before it are ignored.
 3. Confirm `CLIENT_MAP` account names exactly match Zoho account names and point to the intended Linear team/project.
 4. Confirm `LINEAR_TRIAGE_TEAM_ID` and project leads are set as expected.
-5. Trigger a dry run and check the safe log fields only: `ticketNumber`, `action`, `projectId`, `assigneeId`, `priority`.
+5. Trigger a dry run and check the log fields: `ticketNumber`, `action`, `projectId`, `assigneeId`, `priority`, plus temporary debug fields `accountName`, `matchedBy`, `projectName`, the `CLIENT_MAP` keys, and the unique Zoho account names from recently modified tickets.
 6. Confirm dry run made no Linear writes and did not create synced ticket state.
 7. Verify API behavior that cannot be proven by the local test fakes (see "Unverified API points" below).
 8. Switch `DRY_RUN` to `"false"` only when you are ready to write to Linear, then deploy.
@@ -120,7 +120,7 @@ Local runs use the values in `.dev.vars`. Even with `DRY_RUN=true`, a local run 
 - **Queue:** a ticket leaves the queue only after all required work succeeds. Failed items are retried with increasing backoff up to one hour.
 - **Reply detection:** scans use a small time overlap. As a fallback for unverified Zoho reply-modified-time behavior, open tracked tickets are re-checked in rotating small batches.
 - **Thread filtering:** only email-channel threads are considered; drafts, private items, and forwards are skipped. The first eligible email becomes the issue description. `SYNC_AGENT_REPLIES="false"` skips agent replies.
-- **Logging:** logs contain counts, IDs, and safe error codes/categories, not email bodies, subjects, addresses, tokens, or request headers.
+- **Logging:** logs contain counts, IDs, and safe error codes/categories, not email bodies, subjects, addresses, tokens, or request headers. Temporary dry-run debug logs also include `CLIENT_MAP` client keys, Zoho account names, matched client keys, and Linear project names.
 - **Email content:** HTML is converted to plain text; scripts, styles, images, tracking links, and clearly detectable quoted history are removed; text is capped at 10,000 characters.
 
 ## Unverified API points and fallbacks

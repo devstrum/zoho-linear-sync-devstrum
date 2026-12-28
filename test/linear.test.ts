@@ -35,6 +35,7 @@ class FakeSdk implements LinearSdk {
   issuesByUrl = new Map<string, string>();
   commentsById = new Map<string, string>();
   projectLeads = new Map<string, string | undefined>();
+  projectNames = new Map<string, string | undefined>();
   teamTriageStates = new Map<string, string | undefined>();
   teamDefaultStates = new Map<string, string | undefined>();
 
@@ -73,9 +74,11 @@ class FakeSdk implements LinearSdk {
     return { nodes: commentId === undefined ? [] : [{ id: commentId }] };
   }
 
-  async project(id: string): Promise<{ leadId?: string | undefined }> {
+  async project(
+    id: string,
+  ): Promise<{ leadId?: string | undefined; name?: string | undefined }> {
     this.projectIds.push(id);
-    return { leadId: this.projectLeads.get(id) };
+    return { leadId: this.projectLeads.get(id), name: this.projectNames.get(id) };
   }
 
   async team(id: string): Promise<{
@@ -136,6 +139,7 @@ describe("LinearService.resolveIssueSettings", () => {
   it("assigns the project lead and leaves the state to the project default", async () => {
     const sdk = new FakeSdk();
     sdk.projectLeads.set("project-1", "lead-1");
+    sdk.projectNames.set("project-1", "Example Project");
     sdk.teamTriageStates.set("team-1", "should-not-be-used");
     const service = new LinearService(sdk);
 
@@ -144,6 +148,7 @@ describe("LinearService.resolveIssueSettings", () => {
     expect(settings).toEqual({
       teamId: "team-1",
       projectId: "project-1",
+      projectName: "Example Project",
       assigneeId: "lead-1",
       stateId: null,
     });
@@ -162,6 +167,7 @@ describe("LinearService.resolveIssueSettings", () => {
     expect(settings).toEqual({
       teamId: "team-1",
       projectId: "project-1",
+      projectName: null,
       assigneeId: null,
       stateId: "triage-state",
     });
@@ -189,6 +195,7 @@ describe("LinearService.resolveIssueSettings", () => {
     expect(settings).toEqual({
       teamId: "triage-team",
       projectId: null,
+      projectName: null,
       assigneeId: null,
       stateId: "triage-state",
     });
@@ -211,6 +218,7 @@ describe("LinearService.ensureIssue", () => {
       settings: {
         teamId: "team-1",
         projectId: "project-1",
+        projectName: "Example Project",
         assigneeId: "lead-1",
         stateId: null,
       },
@@ -251,6 +259,7 @@ describe("LinearService.ensureIssue", () => {
       settings: {
         teamId: "team-1",
         projectId: null,
+        projectName: null,
         assigneeId: null,
         stateId: "triage-state",
       },
@@ -277,6 +286,7 @@ describe("LinearService.ensureIssue", () => {
       settings: {
         teamId: "team-1",
         projectId: "project-1",
+        projectName: "Example Project",
         assigneeId: "lead-1",
         stateId: null,
       },
@@ -306,6 +316,7 @@ describe("LinearService.ensureIssue", () => {
       settings: {
         teamId: "team-1",
         projectId: null,
+        projectName: null,
         assigneeId: null,
         stateId: null,
       },
@@ -330,6 +341,7 @@ describe("LinearService.ensureIssue", () => {
         settings: {
           teamId: "team-1",
           projectId: null,
+          projectName: null,
           assigneeId: null,
           stateId: null,
         },
@@ -356,6 +368,7 @@ describe("LinearService.ensureIssue", () => {
         settings: {
           teamId: "team-1",
           projectId: null,
+          projectName: null,
           assigneeId: null,
           stateId: null,
         },
@@ -455,6 +468,7 @@ describe("LinearService error mapping", () => {
         settings: {
           teamId: "team-1",
           projectId: null,
+          projectName: null,
           assigneeId: null,
           stateId: null,
         },

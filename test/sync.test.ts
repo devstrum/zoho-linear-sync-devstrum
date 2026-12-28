@@ -139,6 +139,7 @@ describe("runSync", () => {
     expect(linear.issues[0]?.settings).toEqual({
       teamId: "team-triage",
       projectId: null,
+      projectName: null,
       assigneeId: null,
       stateId: "state-triage",
     });
@@ -167,12 +168,17 @@ describe("runSync", () => {
       remaining: 0,
     });
     expect(logs.events).toEqual([
+      { event: "debug_client_map_keys", clientKeys: ["Known Client"] },
+      { event: "debug_recent_account_names", accountNames: ["Known Client"] },
       {
         ticketNumber: "1001",
         action: "create_issue",
         projectId: "project-known",
         assigneeId: "lead-1",
         priority: 2,
+        accountName: "Known Client",
+        matchedBy: "Known Client",
+        projectName: "Known Project",
       },
     ]);
     expect(linear.issues).toHaveLength(0);
@@ -184,6 +190,97 @@ describe("runSync", () => {
     expect(store.states.size).toBe(0);
     expect(store.queue.size).toBe(0);
     expect(await store.getLastScanAt()).toBeNull();
+  });
+
+  it("logs temporary dry-run debug names once and unmatched routing fields per ticket", async () => {
+    const logs = collectLogs();
+    const deps = setup({
+      config: makeConfig({
+        dryRun: true,
+        clientMap: new Map([
+          ["Known Client", { teamId: "team-known", projectId: "project-known" }],
+          ["Second Client", { teamId: "team-second", projectId: "project-second" }],
+        ]),
+      }),
+      log: logs.log,
+    });
+    const desk = deps.desk as FakeDesk;
+    const known = makeTicket({ id: "ticket-1", ticketNumber: "1001", accountName: "Known Client" });
+    const duplicate = makeTicket({
+      id: "ticket-2",
+      ticketNumber: "1002",
+      accountName: "Known Client",
+      createdTime: "2026-01-01T10:05:00.000Z",
+    });
+    const lookedUp = makeTicket({
+      id: "ticket-3",
+      ticketNumber: "1003",
+      accountName: undefined,
+      accountId: "account-1",
+      createdTime: "2026-01-01T10:10:00.000Z",
+    });
+    desk.accounts.set("account-1", { id: "account-1", accountName: "Unknown Client" });
+    desk.tickets = [known, duplicate, lookedUp];
+
+    const result = await runSync(deps);
+
+    expect(result.ok).toBe(true);
+    const debugEvents = logs.events.filter((entry) => "event" in entry);
+    expect(debugEvents).toEqual([
+      { event: "debug_client_map_keys", clientKeys: ["Known Client", "Second Client"] },
+      { event: "debug_recent_account_names", accountNames: ["Known Client", "Unknown Client"] },
+    ]);
+    const serializedDebug = JSON.stringify(debugEvents);
+    expect(serializedDebug).not.toContain("team-known");
+    expect(serializedDebug).not.toContain("team-second");
+    expect(serializedDebug).not.toContain("project-known");
+    expect(serializedDebug).not.toContain("project-second");
+    expect(serializedDebug).not.toContain("account-1");
+    expect(serializedDebug).not.toContain("ticket-1");
+
+    const ticketEvents = logs.events.filter((entry) => !("event" in entry));
+    expect(ticketEvents).toEqual([
+      {
+        ticketNumber: "1001",
+        action: "create_issue",
+        projectId: "project-known",
+        assigneeId: "lead-1",
+        priority: 2,
+        accountName: "Known Client",
+        matchedBy: "Known Client",
+        projectName: "Known Project",
+      },
+      {
+        ticketNumber: "1002",
+        action: "create_issue",
+        projectId: "project-known",
+        assigneeId: "lead-1",
+        priority: 2,
+        accountName: "Known Client",
+        matchedBy: "Known Client",
+        projectName: "Known Project",
+      },
+      {
+        ticketNumber: "1003",
+        action: "create_issue",
+        projectId: null,
+        assigneeId: null,
+        priority: 2,
+        accountName: "Unknown Client",
+        matchedBy: null,
+        projectName: null,
+      },
+    ]);
+  });
+
+  it("does not emit temporary dry-run debug events in live mode", async () => {
+    const logs = collectLogs();
+    const deps = setup({ config: makeConfig({ dryRun: false }), log: logs.log });
+    seedFirstEmail(deps);
+
+    await runSync(deps);
+
+    expect(logs.events).toEqual([]);
   });
 
   it("keeps a failed ticket queued with backoff and succeeds on retry", async () => {

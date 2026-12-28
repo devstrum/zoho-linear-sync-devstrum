@@ -64,7 +64,7 @@ export interface LinearSdk {
     first: number;
     includeArchived: boolean;
   }): Promise<{ nodes: LinearCommentRef[] }>;
-  project(id: string): Promise<{ leadId?: string | undefined }>;
+  project(id: string): Promise<{ leadId?: string | undefined; name?: string | undefined }>;
   team(id: string): Promise<{
     triageIssueStateId?: string | undefined;
     defaultIssueStateId?: string | undefined;
@@ -138,6 +138,7 @@ function wrapLinearError(error: unknown): LinearClientError {
 export interface IssueSettings {
   teamId: string;
   projectId: string | null;
+  projectName: string | null;
   assigneeId: string | null;
   stateId: string | null;
 }
@@ -179,25 +180,27 @@ export class LinearService {
   }
 
   async resolveIssueSettings(route: IssueRoute): Promise<IssueSettings> {
-    if (route.projectId === null) {
+    const projectId = route.projectId;
+    if (projectId === null) {
       return {
         teamId: route.teamId,
         projectId: null,
+        projectName: null,
         assigneeId: null,
         stateId: await this.getTriageStateId(route.teamId),
       };
     }
-    let assigneeId: string | null = null;
-    if (route.assignToProjectLead) {
-      assigneeId = await this.getProjectLeadId(route.projectId);
-    }
+    const project = await this.run(() => this.sdk.project(projectId));
+    const assigneeId = route.assignToProjectLead ? (project.leadId ?? null) : null;
+    const projectName = project.name?.trim() || null;
     const stateId =
       route.useTriageState || assigneeId === null
         ? await this.getTriageStateId(route.teamId)
         : null;
     return {
       teamId: route.teamId,
-      projectId: route.projectId,
+      projectId,
+      projectName,
       assigneeId,
       stateId,
     };
@@ -303,11 +306,6 @@ export class LinearService {
     } catch {
       return null;
     }
-  }
-
-  private async getProjectLeadId(projectId: string): Promise<string | null> {
-    const project = await this.run(() => this.sdk.project(projectId));
-    return project.leadId ?? null;
   }
 
   private async getTriageStateId(teamId: string): Promise<string | null> {

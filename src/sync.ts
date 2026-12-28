@@ -86,7 +86,26 @@ export interface SyncLogEvent {
   projectId: string | null;
   assigneeId: string | null;
   priority: number;
+  // TEMPORARY DEBUG: remove accountName, matchedBy, and projectName after dry-run routing checks.
+  accountName: string | null;
+  matchedBy: string | null;
+  projectName: string | null;
 }
+
+// TEMPORARY DEBUG: remove these dry-run debug events after routing checks.
+export interface ClientMapKeysDebugEvent {
+  event: "debug_client_map_keys";
+  clientKeys: string[];
+}
+
+// TEMPORARY DEBUG: remove these dry-run debug events after routing checks.
+export interface RecentAccountNamesDebugEvent {
+  event: "debug_recent_account_names";
+  accountNames: string[];
+}
+
+export type SyncDebugEvent = ClientMapKeysDebugEvent | RecentAccountNamesDebugEvent;
+export type SyncLogEntry = SyncLogEvent | SyncDebugEvent;
 
 export interface RunSyncDeps {
   config: AppConfig;
@@ -94,7 +113,7 @@ export interface RunSyncDeps {
   linear: SyncLinear;
   store: SyncStore;
   now?: () => number;
-  log?: (event: SyncLogEvent) => void;
+  log?: (event: SyncLogEntry) => void;
 }
 
 export interface RunSyncResult {
@@ -248,6 +267,14 @@ async function resolveAccountName(
   return name;
 }
 
+function matchedClientKey(accountName: string | undefined, config: AppConfig): string | null {
+  const key = accountName?.trim() ?? "";
+  if (key === "" || !config.clientMap.has(key)) {
+    return null;
+  }
+  return key;
+}
+
 async function previewTicket(
   ticket: ZohoTicket,
   existingState: TicketState | null,
@@ -263,6 +290,10 @@ async function previewTicket(
     projectId: settings.projectId,
     assigneeId: settings.assigneeId,
     priority: mapPriority(ticket.priority),
+    // TEMPORARY DEBUG: remove these fields after dry-run routing checks.
+    accountName: accountName ?? null,
+    matchedBy: matchedClientKey(accountName, deps.config),
+    projectName: settings.projectName,
   };
 }
 
@@ -271,7 +302,19 @@ export async function runSync(deps: RunSyncDeps): Promise<RunSyncResult> {
   const nowMs = now();
   const config = deps.config;
 
+  if (config.dryRun) {
+    // TEMPORARY DEBUG: log only CLIENT_MAP keys once per dry run, never IDs or other secrets.
+    deps.log?.({
+      event: "debug_client_map_keys",
+      clientKeys: [...config.clientMap.keys()],
+    });
+  }
+
   if (nowMs < config.syncStartAt.getTime()) {
+    if (config.dryRun) {
+      // TEMPORARY DEBUG: keep the once-per-run names event even when the run returns early.
+      deps.log?.({ event: "debug_recent_account_names", accountNames: [] });
+    }
     return {
       ok: true,
       dryRun: config.dryRun,
@@ -297,6 +340,20 @@ export async function runSync(deps: RunSyncDeps): Promise<RunSyncResult> {
   const eligible = found.filter((ticket) => isEligibleTicket(ticket, config));
 
   if (config.dryRun) {
+    const accountCache = new Map<string, string | undefined>();
+    const recentAccountNames = new Set<string>();
+    for (const ticket of found) {
+      const accountName = await resolveAccountName(ticket, deps.desk, accountCache);
+      if (accountName !== undefined) {
+        recentAccountNames.add(accountName);
+      }
+    }
+    // TEMPORARY DEBUG: log unique Zoho account names from recently modified tickets (names only).
+    deps.log?.({
+      event: "debug_recent_account_names",
+      accountNames: [...recentAccountNames].sort(),
+    });
+
     const candidates: Array<{ ticket: ZohoTicket; state: TicketState | null }> = [];
     for (const ticket of eligible) {
       const state = await deps.store.getTicketState(ticket.id);
@@ -306,7 +363,6 @@ export async function runSync(deps: RunSyncDeps): Promise<RunSyncResult> {
       candidates.push({ ticket, state });
     }
     const previewBatch = candidates.slice(0, config.maxTicketsPerRun);
-    const accountCache = new Map<string, string | undefined>();
     let processed = 0;
     let failed = 0;
     let stoppedEarly = false;

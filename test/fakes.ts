@@ -9,7 +9,7 @@ import type { IssueRoute } from "../src/policy";
 import type {
   SyncDesk,
   SyncLinear,
-  SyncLogEvent,
+  SyncLogEntry,
   SyncStore,
   TicketQueueItem,
   TrackedTicketSnapshot,
@@ -111,6 +111,7 @@ export class FakeLinear implements SyncLinear {
     return {
       teamId: route.teamId,
       projectId: route.projectId,
+      projectName: known ? "Known Project" : null,
       assigneeId: known ? "lead-1" : null,
       stateId: known ? null : "state-triage",
     };
@@ -318,7 +319,7 @@ export function thread(overrides: Partial<ZohoThread> = {}): ZohoThread {
   };
 }
 
-export function collectLogs(): { events: SyncLogEvent[]; log: (event: SyncLogEvent) => void } {
-  const events: SyncLogEvent[] = [];
+export function collectLogs(): { events: SyncLogEntry[]; log: (event: SyncLogEntry) => void } {
+  const events: SyncLogEntry[] = [];
   return { events, log: (event) => events.push(event) };
 }
