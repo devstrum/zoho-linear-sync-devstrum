@@ -57,6 +57,7 @@ export interface ZohoThread {
   isPrivate?: boolean;
   visibility?: string;
   isDescriptionThread?: boolean;
+  isContentTruncated?: boolean;
   attachmentIds?: string[];
   attachmentCount?: number;
   createdTime?: string;

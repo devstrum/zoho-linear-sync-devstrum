@@ -452,21 +452,24 @@ describe("DeskClient threads and accounts", () => {
     await expect(desk.listThreads("t-1")).resolves.toEqual([]);
   });
 
-  it("fetches thread full content", async () => {
+  it("fetches a single thread with include=plainText and skips fullContent when not truncated", async () => {
     const cache = cacheWith();
+    const calls: URL[] = [];
     const fake = makeFetch((url) => {
-      expect(url.href).toBe(
-        "https://desk.example.test/api/v1/tickets/t-1/threads/th-1/fullContent",
-      );
-      return jsonResponse(
-        thread(1, {
-          id: "th-1",
-          plainText: "Full reply",
-          isDescriptionThread: true,
-          attachmentCount: "1",
-          author: { type: "END_USER" },
-        }),
-      );
+      calls.push(url);
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1") {
+        return jsonResponse(
+          thread(1, {
+            id: "th-1",
+            plainText: "Full reply",
+            isDescriptionThread: true,
+            isContentTruncated: false,
+            attachmentCount: "1",
+            author: { type: "END_USER" },
+          }),
+        );
+      }
+      return jsonResponse({ unexpected: true }, 500);
     });
     const desk = new DeskClient(config, cache, { fetch: fake.fetch, now: () => 1_000_000 });
 
@@ -476,6 +479,138 @@ describe("DeskClient threads and accounts", () => {
       isDescriptionThread: true,
       attachmentCount: 1,
       author: { type: "END_USER" },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.searchParams.get("include")).toBe("plainText");
+  });
+
+  it("reads raw HTML fullContent when the thread is truncated", async () => {
+    const cache = cacheWith();
+    const fake = makeFetch((url) => {
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1") {
+        return jsonResponse(
+          thread(1, {
+            id: "th-1",
+            content: "<p>short</p>",
+            plainText: "short",
+            contentType: "text/html",
+            isContentTruncated: true,
+            attachmentCount: "2",
+            author: { type: "END_USER" },
+            createdTime: "2026-01-01T10:00:00.000Z",
+          }),
+        );
+      }
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1/fullContent") {
+        return new Response("<div>Full <b>HTML</b> reply</div>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const desk = new DeskClient(config, cache, { fetch: fake.fetch, now: () => 1_000_000 });
+
+    const result = await desk.getThreadFullContent("t-1", "th-1");
+
+    expect(result).toMatchObject({
+      id: "th-1",
+      content: "<div>Full <b>HTML</b> reply</div>",
+      contentType: "text/html",
+      isContentTruncated: false,
+      attachmentCount: 2,
+      author: { type: "END_USER" },
+      createdTime: "2026-01-01T10:00:00.000Z",
+    });
+    expect(result.plainText).toBeUndefined();
+  });
+
+  it("reads raw plain-text fullContent when the thread is truncated", async () => {
+    const cache = cacheWith();
+    const fake = makeFetch((url) => {
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1") {
+        return jsonResponse(
+          thread(1, {
+            id: "th-1",
+            content: "<p>short</p>",
+            contentType: "text/html",
+            isContentTruncated: true,
+          }),
+        );
+      }
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1/fullContent") {
+        return new Response("Plain full reply", {
+          status: 200,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const desk = new DeskClient(config, cache, { fetch: fake.fetch, now: () => 1_000_000 });
+
+    await expect(desk.getThreadFullContent("t-1", "th-1")).resolves.toMatchObject({
+      id: "th-1",
+      content: "Plain full reply",
+      plainText: "Plain full reply",
+      contentType: "text/plain",
+    });
+  });
+
+  it("reads a JSON thread object from fullContent when the thread is truncated", async () => {
+    const cache = cacheWith();
+    const fake = makeFetch((url) => {
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1") {
+        return jsonResponse(
+          thread(1, { id: "th-1", plainText: "short", isContentTruncated: true }),
+        );
+      }
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1/fullContent") {
+        return jsonResponse(
+          thread(1, {
+            id: "th-1",
+            content: "<p>Full JSON reply</p>",
+            plainText: "Full JSON reply",
+            isContentTruncated: false,
+            author: { type: "END_USER" },
+          }),
+        );
+      }
+      return new Response(null, { status: 404 });
+    });
+    const desk = new DeskClient(config, cache, { fetch: fake.fetch, now: () => 1_000_000 });
+
+    await expect(desk.getThreadFullContent("t-1", "th-1")).resolves.toMatchObject({
+      id: "th-1",
+      content: "<p>Full JSON reply</p>",
+      plainText: "Full JSON reply",
+      author: { type: "END_USER" },
+    });
+  });
+
+  it("falls back to the single thread when fullContent returns 204", async () => {
+    const cache = cacheWith();
+    const fake = makeFetch((url) => {
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1") {
+        return jsonResponse(
+          thread(1, {
+            id: "th-1",
+            content: "<p>Truncated start</p>",
+            contentType: "text/html",
+            isContentTruncated: true,
+          }),
+        );
+      }
+      if (url.pathname === "/api/v1/tickets/t-1/threads/th-1/fullContent") {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    const desk = new DeskClient(config, cache, { fetch: fake.fetch, now: () => 1_000_000 });
+
+    await expect(desk.getThreadFullContent("t-1", "th-1")).resolves.toMatchObject({
+      id: "th-1",
+      content: "<p>Truncated start</p>",
+      contentType: "text/html",
     });
   });
 

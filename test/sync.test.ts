@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { DeskError } from "../src/desk";
 import { LinearClientError } from "../src/linear";
 import { backoffMs, runSync } from "../src/sync";
 import type { RunSyncDeps, SyncFailureLogEvent } from "../src/sync";
@@ -469,6 +470,63 @@ describe("runSync", () => {
       status: 422,
       message: "Linear request failed status 422",
     });
+  });
+
+  it("does not stop the run when one ticket has a local Zoho response error", async () => {
+    const logs = collectLogs();
+    const deps = setup({ config: makeConfig({ dryRun: false }), log: logs.log });
+    const first = makeTicket({ id: "ticket-1", ticketNumber: "1001" });
+    const second = makeTicket({ id: "ticket-2", ticketNumber: "1002" });
+    const firstThread = thread({ id: "thread-a", plainText: "First email" });
+    const secondThread = thread({ id: "thread-b", plainText: "Second email" });
+    deps.desk.tickets = [first, second];
+    deps.desk.threadsByTicket.set(first.id, [firstThread]);
+    deps.desk.threadsByTicket.set(second.id, [secondThread]);
+    deps.desk.fullContentErrors.set(
+      firstThread.id,
+      new DeskError("Unexpected Zoho thread response"),
+    );
+    const linear = deps.linear as FakeLinear;
+    const store = deps.store as MemoryStore;
+
+    const result = await runSync(deps);
+
+    expect(result.ok).toBe(false);
+    expect(result.failed).toBe(1);
+    expect(result.processed).toBe(1);
+    expect(result.remaining).toBe(1);
+    expect(result.stoppedEarly).toBe(false);
+    expect(result.stopReason).toBeUndefined();
+    expect(linear.issues).toHaveLength(1);
+    expect(store.queue.has(first.id)).toBe(true);
+    expect(store.queue.has(second.id)).toBe(false);
+    const failure = logs.events.find(
+      (entry): entry is SyncFailureLogEvent =>
+        "event" in entry && entry.event === "sync_failure",
+    );
+    expect(failure).toMatchObject({
+      step: "get_thread_full_content",
+      ticketNumber: "1001",
+      errorName: "DeskError",
+      status: null,
+      message: "Unexpected Zoho thread response",
+    });
+  });
+
+  it("stops early on retryable Zoho network errors", async () => {
+    const deps = setup({ config: makeConfig({ dryRun: false }) });
+    seedFirstEmail(deps);
+    deps.desk.fullContentErrors.set(
+      "thread-1",
+      new DeskError("Zoho request failed", { retryable: true }),
+    );
+
+    const result = await runSync(deps);
+
+    expect(result.ok).toBe(false);
+    expect(result.failed).toBe(1);
+    expect(result.stoppedEarly).toBe(true);
+    expect(result.stopReason).toBe("ZohoRequestFailed");
   });
 
   it("logs sanitized dry-run preview failures", async () => {

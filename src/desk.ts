@@ -36,12 +36,17 @@ export interface DeskClientOptions {
 export class DeskError extends Error {
   readonly status: number | undefined;
   readonly code: string | undefined;
+  readonly retryable: boolean;
 
-  constructor(message: string, details: { status?: number; code?: string } = {}) {
+  constructor(
+    message: string,
+    details: { status?: number; code?: string; retryable?: boolean } = {},
+  ) {
     super(message);
     this.name = "DeskError";
     this.status = details.status;
     this.code = details.code;
+    this.retryable = details.retryable === true;
   }
 }
 
@@ -118,8 +123,7 @@ function apiError(status: number, data: unknown): DeskError {
   return new DeskError(message, { status, code });
 }
 
-async function readJsonBody(response: Response): Promise<unknown> {
-  const text = await response.text();
+function parseJsonText(text: string): unknown {
   if (text.trim() === "") {
     return null;
   }
@@ -128,6 +132,66 @@ async function readJsonBody(response: Response): Promise<unknown> {
   } catch {
     return undefined;
   }
+}
+
+async function readJsonBody(response: Response): Promise<unknown> {
+  return parseJsonText(await response.text());
+}
+
+interface AuthorizedTextResponse {
+  status: number;
+  contentType: string;
+  text: string;
+}
+
+function rawThreadContent(
+  mapped: ZohoThread,
+  text: string,
+  responseContentType: string,
+): ZohoThread {
+  const header = responseContentType.toLowerCase();
+  const fallback = mapped.contentType ?? "text/plain";
+  const contentType =
+    header.includes("html")
+      ? "text/html"
+      : header.includes("plain")
+        ? "text/plain"
+        : fallback;
+  const isHtml = contentType.toLowerCase().includes("html");
+  return {
+    ...mapped,
+    content: text,
+    plainText: isHtml ? undefined : text,
+    contentType,
+    isContentTruncated: false,
+  };
+}
+
+function parseFullContentThread(
+  mapped: ZohoThread,
+  response: AuthorizedTextResponse,
+): ZohoThread {
+  if (response.status === 204 || response.text.trim() === "") {
+    return mapped;
+  }
+  const payload = parseJsonText(response.text);
+  if (isRecord(payload)) {
+    const parsed = mapThread(payload);
+    if (!parsed) {
+      throw new DeskError("Zoho thread response is missing an id");
+    }
+    return parsed;
+  }
+  if (Array.isArray(payload) && payload.length === 1 && isRecord(payload[0])) {
+    const parsed = mapThread(payload[0]);
+    if (parsed) {
+      return parsed;
+    }
+  }
+  if (typeof payload === "string") {
+    return rawThreadContent(mapped, payload, response.contentType || mapped.contentType || "");
+  }
+  return rawThreadContent(mapped, response.text, response.contentType);
 }
 
 function mapLastThread(value: unknown): ZohoTicket["lastThread"] {
@@ -215,6 +279,7 @@ function mapThread(value: unknown): ZohoThread | null {
     isPrivate: booleanField(value.isPrivate),
     visibility: nonEmptyString(value.visibility)?.toLowerCase(),
     isDescriptionThread: booleanField(value.isDescriptionThread),
+    isContentTruncated: booleanField(value.isContentTruncated),
     attachmentIds: attachmentIdsRaw,
     attachmentCount,
     createdTime: stringField(value.createdTime),
@@ -313,9 +378,8 @@ export class DeskClient {
     if (ticket === "" || thread === "") {
       throw new DeskError("Zoho ticket or thread ID is missing");
     }
-    const payload = await this.authorizedGet(
-      `/tickets/${encodeURIComponent(ticket)}/threads/${encodeURIComponent(thread)}/fullContent`,
-    );
+    const path = `/tickets/${encodeURIComponent(ticket)}/threads/${encodeURIComponent(thread)}`;
+    const payload = await this.authorizedGet(path, { include: "plainText" });
     if (!isRecord(payload)) {
       throw new DeskError("Unexpected Zoho thread response");
     }
@@ -323,7 +387,11 @@ export class DeskClient {
     if (!mapped) {
       throw new DeskError("Zoho thread response is missing an id");
     }
-    return mapped;
+    if (mapped.isContentTruncated !== true) {
+      return mapped;
+    }
+    const full = await this.authorizedRequest(`${path}/fullContent`);
+    return parseFullContentThread(mapped, full);
   }
 
   async searchTicketsModifiedBetween(start: Date, end: Date): Promise<ZohoTicket[]> {
@@ -442,7 +510,7 @@ export class DeskClient {
       });
     } catch {
       await this.cache.setToken(null);
-      throw new DeskError("Zoho token request failed");
+      throw new DeskError("Zoho token request failed", { retryable: true });
     }
     const payload = await readJsonBody(response);
     if (!response.ok) {
@@ -473,11 +541,11 @@ export class DeskClient {
     return token;
   }
 
-  private async authorizedGet(
+  private async authorizedRequest(
     path: string,
     params?: Record<string, string>,
     allowRetry = true,
-  ): Promise<unknown> {
+  ): Promise<AuthorizedTextResponse> {
     const url = new URL(`${this.config.zohoApiUrl}${path}`);
     if (params) {
       for (const [key, value] of Object.entries(params)) {
@@ -496,16 +564,28 @@ export class DeskClient {
         },
       });
     } catch {
-      throw new DeskError("Zoho request failed");
+      throw new DeskError("Zoho request failed", { retryable: true });
     }
     if (response.status === 401 && allowRetry) {
       await this.cache.setToken(null);
-      return this.authorizedGet(path, params, false);
+      return this.authorizedRequest(path, params, false);
     }
-    const payload = await readJsonBody(response);
+    const text = await response.text();
     if (!response.ok) {
-      throw apiError(response.status, payload);
+      throw apiError(response.status, parseJsonText(text));
     }
-    return payload;
+    return {
+      status: response.status,
+      contentType: response.headers.get("Content-Type") ?? "",
+      text,
+    };
+  }
+
+  private async authorizedGet(
+    path: string,
+    params?: Record<string, string>,
+  ): Promise<unknown> {
+    const response = await this.authorizedRequest(path, params);
+    return parseJsonText(response.text);
   }
 }

@@ -65,6 +65,7 @@ export class FakeDesk implements SyncDesk {
   accounts = new Map<string, ZohoAccount>();
   threadsByTicket = new Map<string, ZohoThread[]>();
   fullContent = new Map<string, ZohoThread>();
+  fullContentErrors = new Map<string, unknown>();
   searchRanges: Array<{ startMs: number; endMs: number }> = [];
   listThreadsCalls: string[] = [];
   getAccountCalls: string[] = [];
@@ -87,6 +88,9 @@ export class FakeDesk implements SyncDesk {
 
   async getThreadFullContent(ticketId: string, threadId: string): Promise<ZohoThread> {
     this.fullContentCalls.push(threadId);
+    if (this.fullContentErrors.has(threadId)) {
+      throw this.fullContentErrors.get(threadId);
+    }
     const full = this.fullContent.get(threadId);
     if (full !== undefined) {
       return full;

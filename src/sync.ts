@@ -253,7 +253,7 @@ export function isStopEarlyError(error: unknown): boolean {
     return (
       error.status === 429 ||
       (error.status !== undefined && error.status >= 500) ||
-      error.status === undefined
+      (error.status === undefined && error.retryable)
     );
   }
   if (error instanceof LinearClientError) {
