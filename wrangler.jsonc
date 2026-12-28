@@ -10,7 +10,7 @@
   "vars": {
     "ZOHO_ACCOUNTS_URL": "https://accounts.zoho.in",
     "ZOHO_API_URL": "https://desk.zoho.in/api/v1",
-    "DRY_RUN": "true",
+    "DRY_RUN": "false",
     "SYNC_AGENT_REPLIES": "false",
     "MAX_TICKETS_PER_RUN": "5"
   },
