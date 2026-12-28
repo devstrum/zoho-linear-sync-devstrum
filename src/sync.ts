@@ -104,8 +104,20 @@ export interface RecentAccountNamesDebugEvent {
   accountNames: string[];
 }
 
+export const MAX_ERROR_MESSAGE_LENGTH = 300;
+
+export interface SyncFailureLogEvent {
+  event: "sync_failure";
+  dryRun: boolean;
+  step: string;
+  ticketNumber: string | null;
+  errorName: string;
+  status: number | null;
+  message: string;
+}
+
 export type SyncDebugEvent = ClientMapKeysDebugEvent | RecentAccountNamesDebugEvent;
-export type SyncLogEntry = SyncLogEvent | SyncDebugEvent;
+export type SyncLogEntry = SyncLogEvent | SyncDebugEvent | SyncFailureLogEvent;
 
 export interface RunSyncDeps {
   config: AppConfig;
@@ -124,7 +136,12 @@ export interface RunSyncResult {
   failed: number;
   remaining: number;
   stoppedEarly: boolean;
+  stopReason: string | undefined;
   errorType: string | undefined;
+}
+
+interface StepTracker {
+  step: string;
 }
 
 export function backoffMs(attempts: number): number {
@@ -146,6 +163,89 @@ export function classifyError(error: unknown): string {
     return error.code === undefined ? "LinearRequestFailed" : `Linear${error.code}`;
   }
   return "UnknownError";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorStatus(error: unknown): number | null {
+  if (error instanceof DeskError || error instanceof LinearClientError) {
+    return error.status ?? null;
+  }
+  if (isRecord(error) && typeof error.status === "number" && Number.isFinite(error.status)) {
+    return error.status;
+  }
+  return null;
+}
+
+function errorName(error: unknown): string {
+  if (error instanceof Error && error.name.trim() !== "") {
+    return error.name;
+  }
+  return "UnknownError";
+}
+
+function rawErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === "string") {
+    return error;
+  }
+  return "";
+}
+
+const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const AUTHORIZATION_TOKEN_PATTERN = /\b(Bearer|Zoho-oauthtoken)\s+[A-Za-z0-9._~+/=-]+/gi;
+const NAMED_TOKEN_PATTERN =
+  /\b(access_token|refresh_token|token|client_secret|client_id|api_key|apikey|authorization)\b(\s*[:=]\s*)([^\s&,;]+)/gi;
+
+function configSecrets(config: AppConfig): string[] {
+  return [
+    config.zohoClientId,
+    config.zohoClientSecret,
+    config.zohoRefreshToken,
+    config.linearApiKey,
+  ];
+}
+
+export function sanitizeErrorMessage(message: string, secrets: readonly string[] = []): string {
+  let text = message.replace(/\s+/g, " ").trim();
+  text = text.replace(EMAIL_PATTERN, "[email]");
+  text = text.replace(AUTHORIZATION_TOKEN_PATTERN, "$1 [token]");
+  text = text.replace(NAMED_TOKEN_PATTERN, "$1$2[token]");
+  for (const secret of secrets) {
+    const value = secret.trim();
+    if (value.length >= 4) {
+      text = text.split(value).join("[token]");
+    }
+  }
+  return text.length > MAX_ERROR_MESSAGE_LENGTH
+    ? text.slice(0, MAX_ERROR_MESSAGE_LENGTH)
+    : text;
+}
+
+export interface FailureLogDetails {
+  dryRun: boolean;
+  step: string;
+  ticketNumber: string | null;
+  config: AppConfig;
+}
+
+export function createFailureLogEvent(
+  error: unknown,
+  details: FailureLogDetails,
+): SyncFailureLogEvent {
+  return {
+    event: "sync_failure",
+    dryRun: details.dryRun,
+    step: details.step,
+    ticketNumber: details.ticketNumber,
+    errorName: errorName(error),
+    status: errorStatus(error),
+    message: sanitizeErrorMessage(rawErrorMessage(error), configSecrets(details.config)),
+  };
 }
 
 export function isStopEarlyError(error: unknown): boolean {
@@ -280,9 +380,12 @@ async function previewTicket(
   existingState: TicketState | null,
   deps: RunSyncDeps,
   accountCache: Map<string, string | undefined>,
+  tracker: StepTracker,
 ): Promise<SyncLogEvent> {
+  tracker.step = "resolve_account_name";
   const accountName = await resolveAccountName(ticket, deps.desk, accountCache);
   const route = routeTicket(accountName, deps.config.clientMap, deps.config.linearTriageTeamId);
+  tracker.step = "resolve_issue_settings";
   const settings = await deps.linear.resolveIssueSettings(route);
   return {
     ticketNumber: ticketNumber(ticket),
@@ -323,6 +426,7 @@ export async function runSync(deps: RunSyncDeps): Promise<RunSyncResult> {
       failed: 0,
       remaining: 0,
       stoppedEarly: false,
+      stopReason: undefined,
       errorType: undefined,
     };
   }
@@ -366,22 +470,34 @@ export async function runSync(deps: RunSyncDeps): Promise<RunSyncResult> {
     let processed = 0;
     let failed = 0;
     let stoppedEarly = false;
+    let stopReason: string | undefined;
     let errorType: string | undefined;
     for (const candidate of previewBatch) {
+      const tracker: StepTracker = { step: "preview_ticket" };
       try {
         const event = await previewTicket(
           candidate.ticket,
           candidate.state,
           deps,
           accountCache,
+          tracker,
         );
         deps.log?.(event);
         processed += 1;
       } catch (error) {
         failed += 1;
         errorType = classifyError(error);
+        deps.log?.(
+          createFailureLogEvent(error, {
+            dryRun: true,
+            step: tracker.step,
+            ticketNumber: ticketNumber(candidate.ticket),
+            config,
+          }),
+        );
         if (isStopEarlyError(error)) {
           stoppedEarly = true;
+          stopReason = errorType;
           break;
         }
       }
@@ -394,6 +510,7 @@ export async function runSync(deps: RunSyncDeps): Promise<RunSyncResult> {
       failed,
       remaining: Math.max(0, candidates.length - processed),
       stoppedEarly,
+      stopReason,
       errorType,
     };
   }
@@ -421,22 +538,34 @@ export async function runSync(deps: RunSyncDeps): Promise<RunSyncResult> {
   let processed = 0;
   let failed = 0;
   let stoppedEarly = false;
+  let stopReason: string | undefined;
   let lastErrorType: string | undefined;
 
   for (const item of due) {
+    const tracker: StepTracker = { step: "process_ticket" };
     try {
-      await processQueuedTicket(item.ticket, deps, accountCache);
+      await processQueuedTicket(item.ticket, deps, accountCache, tracker);
+      tracker.step = "remove_queue_item";
       await deps.store.removeQueueItem(item.ticket.id);
       processed += 1;
     } catch (error) {
       failed += 1;
       const errorType = classifyError(error);
       lastErrorType = errorType;
+      deps.log?.(
+        createFailureLogEvent(error, {
+          dryRun: false,
+          step: tracker.step,
+          ticketNumber: ticketNumber(item.ticket),
+          config,
+        }),
+      );
       const attempts = item.attempts + 1;
       const nextAttemptAt = now() + backoffMs(attempts);
       await deps.store.failQueueItem(item.ticket.id, attempts, nextAttemptAt, errorType);
       if (isStopEarlyError(error)) {
         stoppedEarly = true;
+        stopReason = errorType;
         break;
       }
     }
@@ -451,6 +580,7 @@ export async function runSync(deps: RunSyncDeps): Promise<RunSyncResult> {
     failed,
     remaining,
     stoppedEarly,
+    stopReason,
     errorType: lastErrorType,
   };
 }
@@ -459,17 +589,22 @@ async function processQueuedTicket(
   ticket: ZohoTicket,
   deps: RunSyncDeps,
   accountCache: Map<string, string | undefined>,
+  tracker: StepTracker,
 ): Promise<void> {
   const config = deps.config;
   const now = deps.now ?? (() => Date.now());
+  tracker.step = "load_ticket_state";
   let state = await deps.store.getTicketState(ticket.id);
   let eligibleThreads: ZohoThread[];
   let firstThread: ZohoThread | null;
 
   if (state === null) {
+    tracker.step = "resolve_account_name";
     const accountName = await resolveAccountName(ticket, deps.desk, accountCache);
     const route = routeTicket(accountName, config.clientMap, config.linearTriageTeamId);
+    tracker.step = "resolve_issue_settings";
     const settings = await deps.linear.resolveIssueSettings(route);
+    tracker.step = "list_threads";
     const threads = sortThreadsOldestFirst(await deps.desk.listThreads(ticket.id));
     eligibleThreads = threads.filter((thread) =>
       isEligibleThread(thread, config.syncAgentReplies),
@@ -479,17 +614,20 @@ async function processQueuedTicket(
     let firstText = "";
     let firstAttachments = 0;
     if (firstThread !== null) {
+      tracker.step = "get_thread_full_content";
       const full = await deps.desk.getThreadFullContent(ticket.id, firstThread.id);
       firstText = threadText(full, firstThread);
       firstAttachments = full.attachmentCount ?? firstThread.attachmentCount ?? 0;
     }
 
+    tracker.step = "validate_ticket_url";
     const ticketUrl = ticket.webUrl?.trim();
     if (!ticketUrl) {
       throw new Error("Ticket web URL is missing");
     }
 
     const issueId = await ticketIssueId(config.zohoOrgId, ticket.id);
+    tracker.step = "ensure_issue";
     const ensured = await deps.linear.ensureIssue({
       id: issueId,
       ticketUrl,
@@ -510,8 +648,10 @@ async function processQueuedTicket(
       copiedThreadIds: copied,
       lastSeenChange: "",
     };
+    tracker.step = "save_ticket_state";
     await deps.store.saveTicketState(ticket.id, state, ticket, isOpenTicket(ticket), now());
   } else {
+    tracker.step = "list_threads";
     const threads = sortThreadsOldestFirst(await deps.desk.listThreads(ticket.id));
     eligibleThreads = threads.filter((thread) =>
       isEligibleThread(thread, config.syncAgentReplies),
@@ -522,6 +662,7 @@ async function processQueuedTicket(
         ...state,
         copiedThreadIds: [...state.copiedThreadIds, firstThread.id],
       };
+      tracker.step = "save_ticket_state";
       await deps.store.saveTicketState(ticket.id, state, ticket, isOpenTicket(ticket), now());
     }
   }
@@ -531,6 +672,7 @@ async function processQueuedTicket(
     if (copied.has(thread.id)) {
       continue;
     }
+    tracker.step = "get_thread_full_content";
     const full = await deps.desk.getThreadFullContent(ticket.id, thread.id);
     const sender = senderLabel(thread.author?.type ?? full.author?.type);
     if (sender === null) {
@@ -540,6 +682,7 @@ async function processQueuedTicket(
       continue;
     }
     const commentId = await threadCommentId(config.zohoOrgId, thread.id);
+    tracker.step = "ensure_comment";
     await deps.linear.ensureComment({
       id: commentId,
       issueId: state.issueId,
@@ -555,6 +698,7 @@ async function processQueuedTicket(
       ...state,
       copiedThreadIds: [...state.copiedThreadIds, thread.id],
     };
+    tracker.step = "save_ticket_state";
     await deps.store.saveTicketState(ticket.id, state, ticket, isOpenTicket(ticket), now());
   }
 
@@ -562,5 +706,6 @@ async function processQueuedTicket(
     ...state,
     lastSeenChange: changeToken(ticket),
   };
+  tracker.step = "save_ticket_state";
   await deps.store.saveTicketState(ticket.id, finalState, ticket, isOpenTicket(ticket), now());
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { LinearClientError } from "../src/linear";
 import { backoffMs, runSync } from "../src/sync";
-import type { RunSyncDeps } from "../src/sync";
+import type { RunSyncDeps, SyncFailureLogEvent } from "../src/sync";
 import {
   FakeDesk,
   FakeLinear,
@@ -386,5 +386,114 @@ describe("runSync", () => {
     expect(backoffMs(1)).toBe(60_000);
     expect(backoffMs(2)).toBe(120_000);
     expect(backoffMs(20)).toBe(60 * 60_000);
+  });
+
+  it("logs sanitized failure details and why a live run stopped early", async () => {
+    const logs = collectLogs();
+    const config = makeConfig({ dryRun: false });
+    const deps = setup({ config, log: logs.log });
+    seedFirstEmail(deps);
+    const linear = deps.linear as FakeLinear;
+    linear.issueError = new LinearClientError(
+      `Request failed for client.name@example.com Bearer abc.def token=${config.linearApiKey} ${"x".repeat(400)}`,
+      { status: 429, retryable: true },
+    );
+
+    const result = await runSync(deps);
+
+    expect(result.ok).toBe(false);
+    expect(result.stoppedEarly).toBe(true);
+    expect(result.stopReason).toBe("LinearHttp429");
+    const failures = logs.events.filter(
+      (entry): entry is SyncFailureLogEvent =>
+        "event" in entry && entry.event === "sync_failure",
+    );
+    expect(failures).toHaveLength(1);
+    const failure = failures[0];
+    expect(failure).toMatchObject({
+      event: "sync_failure",
+      dryRun: false,
+      step: "ensure_issue",
+      ticketNumber: "1001",
+      errorName: "LinearClientError",
+      status: 429,
+    });
+    const message = failure?.message ?? "";
+    expect(message.length).toBeLessThanOrEqual(300);
+    expect(message).toContain("[email]");
+    expect(message).toContain("Bearer [token]");
+    expect(message).toContain("token=[token]");
+    expect(message).not.toContain("client.name@example.com");
+    expect(message).not.toContain("abc.def");
+    expect(message).not.toContain(config.linearApiKey);
+  });
+
+  it("logs the step when adding a reply comment fails", async () => {
+    const logs = collectLogs();
+    const deps = setup({ config: makeConfig({ dryRun: false }), log: logs.log });
+    const ticket = makeTicket();
+    seedFirstEmail(deps, ticket);
+    const linear = deps.linear as FakeLinear;
+    const store = deps.store as MemoryStore;
+    await runSync(deps);
+    store.seedState(
+      ticket.id,
+      { issueId: "issue-1", copiedThreadIds: ["thread-1"], lastSeenChange: "old" },
+      ticket,
+    );
+    const reply = thread({
+      id: "thread-2",
+      plainText: "Client follow-up",
+      createdTime: "2026-01-01T11:00:00.000Z",
+    });
+    deps.desk.tickets = [{ ...ticket, modifiedTime: "2026-01-01T11:00:00.000Z" }];
+    deps.desk.threadsByTicket.set(ticket.id, [thread(), reply]);
+    deps.desk.fullContent.set(reply.id, reply);
+    linear.commentError = new LinearClientError("Linear request failed status 422", {
+      status: 422,
+      retryable: false,
+    });
+
+    const result = await runSync(deps);
+
+    expect(result.stoppedEarly).toBe(false);
+    expect(result.stopReason).toBeUndefined();
+    const failure = logs.events.find(
+      (entry): entry is SyncFailureLogEvent =>
+        "event" in entry && entry.event === "sync_failure",
+    );
+    expect(failure).toMatchObject({
+      step: "ensure_comment",
+      ticketNumber: "1001",
+      errorName: "LinearClientError",
+      status: 422,
+      message: "Linear request failed status 422",
+    });
+  });
+
+  it("logs sanitized dry-run preview failures", async () => {
+    const logs = collectLogs();
+    const deps = setup({ config: makeConfig({ dryRun: true }), log: logs.log });
+    seedFirstEmail(deps);
+    const linear = deps.linear as FakeLinear;
+    linear.resolveIssueSettings = async () => {
+      throw new Error("Lookup failed for user@example.com");
+    };
+
+    const result = await runSync(deps);
+
+    expect(result.stoppedEarly).toBe(false);
+    const failure = logs.events.find(
+      (entry): entry is SyncFailureLogEvent =>
+        "event" in entry && entry.event === "sync_failure",
+    );
+    expect(failure).toMatchObject({
+      dryRun: true,
+      step: "resolve_issue_settings",
+      ticketNumber: "1001",
+      errorName: "Error",
+      status: null,
+      message: "Lookup failed for [email]",
+    });
   });
 });

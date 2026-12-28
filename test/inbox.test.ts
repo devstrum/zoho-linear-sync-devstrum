@@ -20,6 +20,7 @@ describe("shouldResetFailureState", () => {
     failed: 0,
     remaining: 0,
     stoppedEarly: false,
+    stopReason: undefined,
     errorType: undefined,
   };
 

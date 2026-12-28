@@ -5,7 +5,7 @@ import { ConfigError, parseConfig } from "./config";
 import { DeskClient } from "./desk";
 import type { CachedToken, TokenCache } from "./desk";
 import { LinearService } from "./linear";
-import { classifyError, runSync } from "./sync";
+import { classifyError, createFailureLogEvent, runSync } from "./sync";
 import type {
   RunSyncResult,
   SyncStore,
@@ -409,6 +409,17 @@ export class SyncInbox
           log: (event) => console.log(JSON.stringify(event)),
         });
       } catch (error) {
+        const errorType = classifyError(error);
+        console.log(
+          JSON.stringify(
+            createFailureLogEvent(error, {
+              dryRun: config.dryRun,
+              step: "run_sync",
+              ticketNumber: null,
+              config,
+            }),
+          ),
+        );
         result = {
           ok: false,
           dryRun: config.dryRun,
@@ -417,7 +428,8 @@ export class SyncInbox
           failed: 0,
           remaining: 0,
           stoppedEarly: true,
-          errorType: classifyError(error),
+          stopReason: errorType,
+          errorType,
         };
       }
 
@@ -449,6 +461,7 @@ export class SyncInbox
             failed: result.failed,
             remaining: result.remaining,
             stoppedEarly: result.stoppedEarly,
+            stopReason: result.stopReason ?? null,
           }),
         );
       }
